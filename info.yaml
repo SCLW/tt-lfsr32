@@ -1,0 +1,59 @@
+# Tiny Tapeout project information
+project:
+  title:        "LFSR Lunetta Sound Generator"
+  author:       "Lorenz Schwarz"
+  discord:      ""
+  description:  "32-stage LFSR noise/pattern generator with two 32-channel tap multiplexers and multichannel register outputs"
+  language:     "Verilog"
+  clock_hz:     1000000  # suggested; any rate up to 33 MHz output limit works — pitch scales with clock
+
+  # How many tiles your design occupies? A single tile is about 167x108 uM.
+  tiles: "1x1"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2 or 8x2
+
+  # Your top module name must start with "tt_um_". Make it unique by including your github username:
+  top_module:  "tt_um_sclw_lfsr32"
+
+  # List your project's source files here.
+  # Source files must be in ./src and you must list each source file separately, one per line.
+  # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
+  source_files:
+    - "project.v"
+    - "lfsr32.v"
+    - "lfsr8.v"
+    - "clkdiv.v"
+
+# The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
+# This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
+pinout:
+  # Inputs
+  ui[0]: "FB_SEL0"
+  ui[1]: "FB_SEL1"
+  ui[2]: "FB_SEL2"
+  ui[3]: "FB_SEL3"
+  ui[4]: "FB_SEL4"
+  ui[5]: "RATE0"
+  ui[6]: "RATE1"
+  ui[7]: "RATE2"
+
+  # Outputs
+  uo[0]: "TAP4"
+  uo[1]: "TAP8"
+  uo[2]: "TAP12"
+  uo[3]: "TAP16"
+  uo[4]: "TAP20"
+  uo[5]: "TAP24"
+  uo[6]: "TAP28"
+  uo[7]: "MUX_OUT"
+
+  # Bidirectional pins
+  uio[0]: "OUT_SEL0"
+  uio[1]: "OUT_SEL1"
+  uio[2]: "OUT_SEL2"
+  uio[3]: "OUT_SEL3"
+  uio[4]: "OUT_SEL4"
+  uio[5]: "FREEZE"
+  uio[6]: "INJECT"
+  uio[7]: "RATE3"
+
+# Do not change!
+yaml_version: 6
