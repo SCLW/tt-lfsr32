@@ -4,44 +4,47 @@ This file is used to generate your project datasheet.
 
 ## How it works
 
-A Lunetta-style sound generator: a 32-stage Fibonacci linear-feedback shift register (LFSR) produces pseudo-random bit streams that are sent raw — as square pulses — to the output pins. It is the custom-silicon stage of the [LFSR multichannel project](https://github.com/SCLW/hardware-lfsr), which built the same architecture from off-the-shelf logic chips (CD4094 + XNOR + ADG732 multiplexers).
+A Lunetta-style sound generator built from two 32-stage Fibonacci linear-feedback shift registers (LFSRs), A and B. It belongs to the [LFSR multichannel project](https://github.com/SCLW/hardware-lfsr), which first built single LFSRs from off-the-shelf logic chips (CD4094 shift registers, XNOR feedback, ADG732 multiplexers).
 
-The signal chain: the system clock feeds a divider (`RATE3..0`, divide by 2^rate up to 32768) that sets the LFSR step rate — the pitch. Each step shifts the register by one; the new input bit is the XOR of stage 32 and a second tap selected by **MUX A** (`FB_SEL4..0`, an on-chip 32:1 multiplexer with 5 parallel select lines, like an ADG732). The tap choice sets the sequence length — from maximum-length pseudo-noise down to short tonal loops — i.e. the timbre. **MUX B** (`OUT_SEL4..0`) picks which register stage drives the main output `MUX_OUT`.
+**Each register** steps on the rising edge of its own external clock (`CLK_A`, `CLK_B`), for example a CD40106 oscillator tuned with a potentiometer. On every step all bits move on by one stage and a new bit enters stage 1. The new bit is the **end bit XNOR the tap bit**:
 
-Lock-up elimination uses the de Bruijn modification: a NOR across stages 1–31 inverts the feedback at the right moment, making the all-zero state a legal step in the cycle. Sequences therefore have the full length 2ⁿ (as described in the hardware-lfsr repo), and the register self-seeds after reset.
+- the **length multiplexer** (32:1) picks the end stage; its bit is also the register's output;
+- the **tap multiplexer** (32:1) picks the second feedback stage.
 
-For multichannel use, stages 4, 8, 12, 16, 20, 24 and 28 are brought out in parallel on `TAP4..TAP28` — seven copies of the sequence, each phase-shifted by four steps, for distribution over a loudspeaker ring.
+All 32 stages always shift, so stages beyond the end stage act as a plain delay line.
 
-A second, 8-stage modulator LFSR (fixed maximal taps 8,6,5,4, also de Bruijn) acts as the chip's LFO. The `FREEZE` and `INJECT` inputs select four modes:
+**Cross-coupling:** the 5 select bits of each multiplexer come from the other register:
 
-| FREEZE | INJECT | Mode |
-|--------|--------|------|
-| 0 | 0 | normal: free-running LFSR |
-| 1 | 0 | freeze: feedback off, the 32 stored bits rotate as a loop |
-| 0 | 1 | inject: feedback forced to 1 (disturb/re-seed by hand) |
-| 1 | 1 | **MOD**: the FB_SEL switches become an LFO routing matrix |
+| Multiplexer | Select bits from |
+|---|---|
+| A's tap | B stages 1–5 |
+| A's length | B stages 6–10 |
+| B's tap | A stages 1–5 |
+| B's length | A stages 6–10 |
 
-In MOD mode the five FB_SEL switches are repurposed as patch switches that route the modulator to its destinations (the feedback tap is then fixed at stages 32+22 unless the LFO drives it):
+Select value v picks stage v+1 (stage 1 holds the lowest bit). As each register runs, it keeps changing the other's length and tap, so the ratio of the two clocks shapes the sound: from clicks and rhythms to stuttering loops, tones and noise.
 
-| Switch | Routes the LFO to |
-|--------|-------------------|
-| FB_SEL0 | rhythm gate: modulator output pauses/resumes the main LFSR (pseudo-random stutter) |
-| FB_SEL1 | MUX B select: the output channel hops pseudo-randomly |
-| FB_SEL2 | MUX A select: the feedback tap mutates — sequence length and timbre change pseudo-randomly |
-| FB_SEL4..3 | LFO speed: 00 = every 4 main steps, 01 = /16, 10 = /64, 11 = /256 |
+**Never equal:** an equality comparator checks whether a register's two select values are the same. If they are, the tap moves by one stage. Without this rule the two registers can trap each other in a near-all-ones state.
 
-All control is via parallel logic inputs — switches, not a CPU.
+**Lock-up:** with XNOR feedback the forbidden state is all ones. A detector over all 32 stages then forces a 0 into stage 1. Reset clears both registers to all zeros, a valid state, so no seed is needed.
+
+**Hold:** `HOLD_LEN_A`, `HOLD_TAP_A`, `HOLD_LEN_B`, `HOLD_TAP_B` freeze the current select value of each multiplexer while high (intended for touch fields).
+
+**Reference mode** (for bit-exact comparison with other implementations of the same LFSR):
+
+- `REF` high: all four multiplexers use a 20-bit config register {length A, tap A, length B, tap B} (5 bits each) instead of the other register. It is shifted in MSB first (length A bit 4 first) from `DATA` on rising `CFG_CLK`.
+- `LOAD` high: stage 1 takes `DATA` instead of the feedback on every step, so any 32-bit state can be clocked in. Only the register whose clock is pulsed is loaded.
+
+**Outputs:** `OUT_A`, `OUT_B` and `OUT_A XOR OUT_B` for listening, plus 11 stages of A in parallel (2, 5, 8, … 32) for multichannel use: each is the same bit stream, delayed by three steps from the previous one.
+
+All inputs pass through 2-flip-flop synchronizers on the system clock.
 
 ## How to test
 
-Clock the design at any rate (audio results are best with a few hundred kHz to a few MHz at the clock pin, then divide down with `RATE`). After reset, the LFSR seeds itself and `MUX_OUT` outputs a bit stream.
+Run the system clock at about 10 MHz. Feed two square-wave clocks into `CLK_A` and `CLK_B` (from the RP2040, a signal generator, or two oscillators); keep each high and low level for at least 3 system clock cycles. Listen to `OUT_A` and `OUT_B` (or `OUT_A_XOR_B`) through a capacitor and a volume control. Start with A at a few kHz and B much slower, then bring the two clocks closer together. Raise the hold inputs to freeze a length or tap.
 
-Set `FB_SEL` to choose the feedback tap (value k selects stage k+1; e.g. `FB_SEL=21` gives taps 32+22). Set `OUT_SEL` to listen to different stages — neighbouring stages give the same stream shifted by one step. Set `RATE` for pitch. Listen on `MUX_OUT` (uo[7], TT Audio Pmod position), or connect several `TAP` pins to separate speakers for the multichannel effect.
-
-The cocotb testbench (`test/`) checks the bit stream against a golden software model, the divider, both multiplexers, lock-up elimination and freeze mode.
+Reference check: set `REF` high, shift in the config length A = 6, tap A = 5 (stage 7 and stage 6), then clock A. `OUT_A` repeats after exactly 127 steps (a maximum-length 7-stage XNOR LFSR).
 
 ## External hardware
 
-- TT Audio Pmod (or any amp/speaker on uo[7] through a series resistor + capacitor)
-- DIP switches / jumpers on ui[7:0] and uio[7:0] for the parallel control inputs
-- Optional: up to 7 additional speaker channels on uo[6:0]
+Two clock sources (e.g. CD40106 oscillators with potentiometers, levelled to 3.3 V), four touch fields or buttons for the hold inputs, and an audio output stage (coupling capacitor, attenuator, jack) or a TT Audio Pmod. A microcontroller drives `REF`, `DATA`, `CFG_CLK` and `LOAD` for reference measurements.

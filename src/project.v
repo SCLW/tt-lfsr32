@@ -2,28 +2,38 @@
  * Copyright (c) 2026 Lorenz Schwarz
  * SPDX-License-Identifier: Apache-2.0
  *
- * LFSR Lunetta sound generator — custom-silicon stage of the PRNG
- * multichannel project (https://github.com/SCLW/hardware-lfsr).
+ * Dual cross-coupled LFSR — Lunetta-style sound generator.
+ * Part of the PRNG multichannel project (https://github.com/SCLW/hardware-lfsr).
  *
- * 32-stage XOR-feedback LFSR, two 32-channel multiplexers with parallel
- * 5-bit select inputs (ADG732 style, no CPU required), clock divider for
- * pitch, all-zero lock-up elimination, and 7 fixed phase-shifted register
- * taps as parallel outputs for multichannel use.
+ * Two 32-stage XNOR LFSRs (A, B), each stepped by its own external clock
+ * (e.g. a CD40106 oscillator with a pot). Each LFSR has a length mux and a
+ * tap mux; their 5 select bits come from the OTHER LFSR:
+ *   A's tap    <- B stages 1-5     A's length <- B stages 6-10
+ *   B's tap    <- A stages 1-5     B's length <- A stages 6-10
+ * Four HOLD inputs freeze the current select value of each mux.
  *
- * Pin map (parallel control):
- *   ui_in[4:0]  FB_SEL   MUX A select: second feedback tap (stage 1..32)
- *   ui_in[7:5]  RATE     clock divider select, low 3 bits (pitch)
- *   uio_in[4:0] OUT_SEL  MUX B select: register stage driven to MUX_OUT
- *   uio_in[5]   FREEZE   stop feedback, rotate stored bits (loop mode)
- *   uio_in[6]   INJECT   force a 1 into the feedback (disturb/seed)
- *   uio_in[7]   RATE3    divider range extension (x256)
- *   uo_out[7]   MUX_OUT  selected bit -> TT Audio Pmod / speaker
- *   uo_out[6:0] TAP4..TAP28  stages 4,8,12,16,20,24,28 in parallel
+ * Reference mode (for comparisons with other implementations):
+ *   REF high: all four muxes use the config register, i.e. the four hold
+ *   registers chained into 20 bits {lenA, tapA, lenB, tapB}, shifted in
+ *   MSB first from DATA on rising CFG_CLK.
+ *   LOAD high: stage 1 of both LFSRs takes DATA instead of the feedback on
+ *   each of their steps, so any register state can be clocked in.
+ *
+ * Pin map:
+ *   ui_in[0]  CLK_A        ui_in[4]  HOLD_LEN_B
+ *   ui_in[1]  CLK_B        ui_in[5]  HOLD_TAP_B
+ *   ui_in[2]  HOLD_LEN_A   ui_in[6]  REF
+ *   ui_in[3]  HOLD_TAP_A   ui_in[7]  DATA
+ *   uio[0]    CFG_CLK (in) uio[1]    LOAD (in)
+ *   uo_out[0] OUT_A   uo_out[1] OUT_B   uo_out[2] OUT_A XOR OUT_B
+ *   uo_out[7:3]  A stages 14, 11, 8, 5, 2
+ *   uio_out[7:2] A stages 32, 29, 26, 23, 20, 17
+ * All inputs pass through 2-flip-flop synchronizers on clk.
  */
 
 `default_nettype none
 
-module tt_um_sclw_lfsr32 (
+module tt_um_sclw_dual_lfsr (
     input  wire [7:0] ui_in,    // Dedicated inputs
     output wire [7:0] uo_out,   // Dedicated outputs
     input  wire [7:0] uio_in,   // IOs: Input path
@@ -34,94 +44,108 @@ module tt_um_sclw_lfsr32 (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  // control inputs
-  wire [4:0] fb_sel  = ui_in[4:0];
-  wire [3:0] rate    = {uio_in[7], ui_in[7:5]};
-  wire [4:0] out_sel = uio_in[4:0];
-  wire       freeze  = uio_in[5];
-  wire       inject  = uio_in[6];
+  // ---------------------------------------------------------------- inputs
+  // 2-flip-flop synchronizers for all asynchronous inputs
+  wire [9:0] raw = {uio_in[1:0], ui_in};
+  reg  [9:0] sync1, sync2;
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      sync1 <= 10'd0;
+      sync2 <= 10'd0;
+    end else begin
+      sync1 <= raw;
+      sync2 <= sync1;
+    end
+  end
 
-  // FREEZE+INJECT both high = MOD mode. In MOD mode the FB_SEL switches
-  // become an LFO routing matrix for the 8-bit modulator LFSR:
-  //   FB_SEL0  route LFO -> rhythm gate (pseudo-random stutter)
-  //   FB_SEL1  route LFO -> MUX B select (output channel hopping)
-  //   FB_SEL2  route LFO -> MUX A select (feedback tap mutates: timbre)
-  //   FB_SEL4..3  LFO speed: 00=/4, 01=/16, 10=/64, 11=/256 main steps
-  // The feedback tap is fixed at stages 32+22 in MOD mode unless the LFO
-  // drives it. FREEZE and INJECT keep their normal meaning only when
-  // asserted alone.
-  wire mod_mode   = freeze & inject;
-  wire freeze_eff = freeze & ~inject;
-  wire inject_eff = inject & ~freeze;
+  wire clk_a    = sync2[0];
+  wire clk_b    = sync2[1];
+  wire hold_len_a = sync2[2];
+  wire hold_tap_a = sync2[3];
+  wire hold_len_b = sync2[4];
+  wire hold_tap_b = sync2[5];
+  wire ref_mode = sync2[6];
+  wire data     = sync2[7];
+  wire cfg_clk  = sync2[8];
+  wire load     = sync2[9];
 
-  wire route_gate = mod_mode & ui_in[0];
-  wire route_muxb = mod_mode & ui_in[1];
-  wire route_muxa = mod_mode & ui_in[2];
-  wire [1:0] lfo_speed = ui_in[4:3];
-
-  // all bidirectional pins are used as inputs
-  assign uio_oe  = 8'b0000_0000;
-  assign uio_out = 8'b0000_0000;
-
-  // clock divider: step-enable pulse sets the pitch
-  wire step;
-  clkdiv divider (
-      .clk  (clk),
-      .rst_n(rst_n),
-      .rate (rate),
-      .step (step)
-  );
-
-  // modulator LFSR step rate: /16 in normal mode, switch-selected in MOD
-  wire [7:0] speed_mask = !mod_mode       ? 8'h0F :
-                          lfo_speed == 2'd0 ? 8'h03 :
-                          lfo_speed == 2'd1 ? 8'h0F :
-                          lfo_speed == 2'd2 ? 8'h3F : 8'hFF;
-  reg [7:0] substep;
+  // rising-edge detection for the three clock inputs
+  reg [2:0] prev;
   always @(posedge clk) begin
     if (!rst_n)
-      substep <= 8'd0;
-    else if (step)
-      substep <= substep + 8'd1;
+      prev <= 3'd0;
+    else
+      prev <= {cfg_clk, clk_b, clk_a};
   end
-  wire step2 = step & ((substep & speed_mask) == 8'd0);
+  wire step_a   = clk_a   & ~prev[0];
+  wire step_b   = clk_b   & ~prev[1];
+  wire cfg_step = cfg_clk & ~prev[2];
 
-  wire [7:0] q2;
-  lfsr8 modulator (
-      .clk  (clk),
-      .rst_n(rst_n),
-      .step (step2),
-      .q    (q2)
+  // ---------------------------------------------------------------- LFSRs
+  wire [31:0] qa, qb;
+  wire        out_a, out_b;
+
+  // live select values, wired from the other LFSR
+  wire [4:0] live_len_a = qb[9:5];
+  wire [4:0] live_tap_a = qb[4:0];
+  wire [4:0] live_len_b = qa[9:5];
+  wire [4:0] live_tap_b = qa[4:0];
+
+  // hold / config registers: track the live value unless held; in REF mode
+  // they form a 20-bit shift chain loaded from DATA on CFG_CLK
+  reg [4:0] r_len_a, r_tap_a, r_len_b, r_tap_b;
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      r_len_a <= 5'd0;
+      r_tap_a <= 5'd0;
+      r_len_b <= 5'd0;
+      r_tap_b <= 5'd0;
+    end else if (ref_mode) begin
+      if (cfg_step)
+        {r_len_a, r_tap_a, r_len_b, r_tap_b} <= {r_len_a[3:0], r_tap_a, r_len_b, r_tap_b, data};
+    end else begin
+      if (!hold_len_a) r_len_a <= live_len_a;
+      if (!hold_tap_a) r_tap_a <= live_tap_a;
+      if (!hold_len_b) r_len_b <= live_len_b;
+      if (!hold_tap_b) r_tap_b <= live_tap_b;
+    end
+  end
+
+  wire [4:0] len_a = (ref_mode | hold_len_a) ? r_len_a : live_len_a;
+  wire [4:0] tap_a = (ref_mode | hold_tap_a) ? r_tap_a : live_tap_a;
+  wire [4:0] len_b = (ref_mode | hold_len_b) ? r_len_b : live_len_b;
+  wire [4:0] tap_b = (ref_mode | hold_tap_b) ? r_tap_b : live_tap_b;
+
+  xlfsr lfsr_a (
+      .clk    (clk),
+      .rst_n  (rst_n),
+      .step   (step_a),
+      .len_sel(len_a),
+      .tap_sel(tap_a),
+      .load   (load),
+      .data   (data),
+      .q      (qa),
+      .out    (out_a)
   );
 
-  // routed LFO destinations:
-  // rhythm gate: modulator output bit pauses the main LFSR
-  wire step_main = step & (~route_gate | q2[7]);
-
-  // MUX A: feedback tap — manual, fixed (stages 32+22), or LFO-driven
-  wire [4:0] fb_sel_eff = !mod_mode  ? fb_sel :
-                          route_muxa ? q2[7:3] : 5'd21;
-
-  // 32-stage LFSR core with MUX A (feedback tap select)
-  wire [31:0] q;
-  lfsr32 core (
-      .clk   (clk),
-      .rst_n (rst_n),
-      .step  (step_main),
-      .fb_sel(fb_sel_eff),
-      .freeze(freeze_eff),
-      .inject(inject_eff),
-      .q     (q)
+  xlfsr lfsr_b (
+      .clk    (clk),
+      .rst_n  (rst_n),
+      .step   (step_b),
+      .len_sel(len_b),
+      .tap_sel(tap_b),
+      .load   (load),
+      .data   (data),
+      .q      (qb),
+      .out    (out_b)
   );
 
-  // MUX B: selected register stage -> audio output (TT Audio Pmod pin).
-  wire [4:0] out_sel_eff = route_muxb ? q2[4:0] : out_sel;
-  assign uo_out[7] = q[out_sel_eff];
-
-  // fixed phase-shifted taps (stages 4,8,12,16,20,24,28) for multichannel
-  assign uo_out[6:0] = {q[27], q[23], q[19], q[15], q[11], q[7], q[3]};
+  // ---------------------------------------------------------------- outputs
+  assign uo_out  = {qa[13], qa[10], qa[7], qa[4], qa[1], out_a ^ out_b, out_b, out_a};
+  assign uio_out = {qa[31], qa[28], qa[25], qa[22], qa[19], qa[16], 2'b00};
+  assign uio_oe  = 8'b1111_1100;
 
   // list unused inputs to prevent warnings
-  wire _unused = &{ena, 1'b0};
+  wire _unused = &{ena, uio_in[7:2], 1'b0};
 
 endmodule

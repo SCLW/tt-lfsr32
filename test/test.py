@@ -1,248 +1,269 @@
 # SPDX-FileCopyrightText: © 2026 Lorenz Schwarz
 # SPDX-License-Identifier: Apache-2.0
 #
-# Testbench for the LFSR Lunetta sound generator.
-# A Python golden model mirrors the RTL registers (divider counter +
-# LFSR state) cycle by cycle and checks all outputs.
+# Testbench for the dual cross-coupled LFSR.
+# A Python golden model mirrors every register of the RTL (input
+# synchronizers, edge detectors, hold/config registers, both LFSRs) clock by
+# clock and checks all outputs. Two further tests check behaviour against
+# theory independently of the model: a maximum-length period in reference
+# mode, and loading a register state.
+
+import random
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 
-MASK32 = 0xFFFF_FFFF
+M32 = 0xFFFF_FFFF
 
-# fixed parallel taps on uo_out[6:0]: stages 4,8,12,16,20,24,28 (q[3],q[7],...)
-PARALLEL_TAPS = [3, 7, 11, 15, 19, 23, 27]
+# phase taps (0-based stage index) on uo_out[7:3] and uio_out[7:2]
+UO_TAPS = [1, 4, 7, 10, 13]           # uo_out[3..7]
+UIO_TAPS = [16, 19, 22, 25, 28, 31]   # uio_out[2..7]
+
+
+def bit(x, i):
+    return (x >> i) & 1
 
 
 class GoldenModel:
-    """Mirrors all chip registers: main LFSR (de Bruijn), divider counter,
-    substep counter and the 8-bit modulator LFSR."""
-
     def __init__(self):
-        self.q = 0       # main LFSR
-        self.cnt = 0     # clkdiv counter
-        self.q2 = 0      # modulator LFSR
-        self.sub = 0     # substep counter (modulator rate = step/16)
+        self.reset()
+
+    def reset(self):
+        self.sync1 = 0
+        self.sync2 = 0
+        self.prev = 0
+        self.r = [0, 0, 0, 0]  # len_a, tap_a, len_b, tap_b
+        self.qa = 0
+        self.qb = 0
+
+    # current (combinational) select values
+    def sels(self):
+        s = self.sync2
+        ref = bit(s, 6)
+        holds = [bit(s, 2), bit(s, 3), bit(s, 4), bit(s, 5)]
+        live = [(self.qb >> 5) & 31, self.qb & 31, (self.qa >> 5) & 31, self.qa & 31]
+        return [self.r[k] if (ref or holds[k]) else live[k] for k in range(4)], live, holds, ref
 
     @staticmethod
-    def _routes(fb_sel, freeze, inject):
-        """In MOD mode the FB_SEL pins are the LFO routing matrix."""
-        mod = freeze & inject
-        gate = mod and (fb_sel >> 0) & 1
-        muxb = mod and (fb_sel >> 1) & 1
-        muxa = mod and (fb_sel >> 2) & 1
-        speed = (fb_sel >> 3) & 3
-        if not mod:
-            smask = 0x0F
+    def tap_eff(length, tap):
+        # never equal: move the tap by one stage if both select values match
+        return tap ^ 1 if tap == length else tap
+
+    @classmethod
+    def lfsr_next(cls, q, length, tap, load, data):
+        tap = cls.tap_eff(length, tap)
+        if load:
+            din = data
+        elif q == M32:
+            din = 0
         else:
-            smask = {0: 0x03, 1: 0x0F, 2: 0x3F, 3: 0xFF}[speed]
-        return mod, gate, muxb, muxa, smask
+            din = 1 - (bit(q, length) ^ bit(q, tap))
+        return ((q << 1) | din) & M32
 
-    def clock_edge(self, fb_sel, rate, freeze=0, inject=0):
-        mod, gate, _muxb, muxa, smask = self._routes(fb_sel, freeze, inject)
-        freeze_eff = freeze & (1 - inject)
-        inject_eff = inject & (1 - freeze)
+    def clock(self, raw):
+        """One rising clock edge with the given raw input bits (10 bits)."""
+        s = self.sync2
+        clk_a, clk_b, data, cfg, load = bit(s, 0), bit(s, 1), bit(s, 7), bit(s, 8), bit(s, 9)
+        step_a = clk_a and not bit(self.prev, 0)
+        step_b = clk_b and not bit(self.prev, 1)
+        cfg_step = cfg and not bit(self.prev, 2)
+        (len_a, tap_a, len_b, tap_b), live, holds, ref = self.sels()
 
-        mask = (1 << rate) - 1
-        step = (self.cnt & mask) == 0
-        step2 = step and (self.sub & smask) == 0
-        step_main = step and ((not gate) or ((self.q2 >> 7) & 1) == 1)
+        qa_n = self.lfsr_next(self.qa, len_a, tap_a, load, data) if step_a else self.qa
+        qb_n = self.lfsr_next(self.qb, len_b, tap_b, load, data) if step_b else self.qb
 
-        if not mod:
-            fb_sel_eff = fb_sel
-        elif muxa:
-            fb_sel_eff = (self.q2 >> 3) & 0x1F
+        r_n = list(self.r)
+        if ref:
+            if cfg_step:
+                chain = (self.r[0] << 15) | (self.r[1] << 10) | (self.r[2] << 5) | self.r[3]
+                chain = ((chain << 1) | data) & 0xFFFFF
+                r_n = [(chain >> 15) & 31, (chain >> 10) & 31, (chain >> 5) & 31, chain & 31]
         else:
-            fb_sel_eff = 21
+            for k in range(4):
+                if not holds[k]:
+                    r_n[k] = live[k]
 
-        # compute next states from current values (like simultaneous flops)
-        q_next, q2_next, sub_next = self.q, self.q2, self.sub
-        if step_main:
-            tap = (self.q >> fb_sel_eff) & 1
-            fb_xor = ((self.q >> 31) & 1) ^ tap
-            nor31 = 1 if (self.q & 0x7FFF_FFFF) == 0 else 0
-            fb = ((self.q >> 31) & 1) if freeze_eff else (fb_xor ^ nor31)
-            fb |= inject_eff
-            q_next = ((self.q << 1) | fb) & MASK32
-        if step2:
-            fb2 = (
-                (self.q2 >> 7) ^ (self.q2 >> 5) ^ (self.q2 >> 4) ^ (self.q2 >> 3)
-            ) & 1
-            fb2 ^= 1 if (self.q2 & 0x7F) == 0 else 0
-            q2_next = ((self.q2 << 1) | fb2) & 0xFF
-        if step:
-            sub_next = (self.sub + 1) & 0xFF
+        self.prev = (cfg << 2) | (clk_b << 1) | clk_a
+        self.sync2 = self.sync1
+        self.sync1 = raw & 0x3FF
+        self.qa, self.qb, self.r = qa_n, qb_n, r_n
 
-        self.q, self.q2, self.sub = q_next, q2_next, sub_next
-        self.cnt = (self.cnt + 1) & 0xFFFF
-
-    def uo_expected(self, out_sel, freeze=0, inject=0, fb_sel=0):
-        _mod, _gate, muxb, _muxa, _ = self._routes(fb_sel, freeze, inject)
-        sel = (self.q2 & 0x1F) if muxb else out_sel
-        mux_out = (self.q >> sel) & 1
-        val = mux_out << 7
-        for i, t in enumerate(PARALLEL_TAPS):
-            val |= ((self.q >> t) & 1) << i
-        return val
+    def outputs(self):
+        (len_a, _ta, len_b, _tb), _l, _h, _r = self.sels()
+        oa, ob = bit(self.qa, len_a), bit(self.qb, len_b)
+        uo = oa | (ob << 1) | ((oa ^ ob) << 2)
+        for n, st in enumerate(UO_TAPS):
+            uo |= bit(self.qa, st) << (3 + n)
+        uio = 0
+        for n, st in enumerate(UIO_TAPS):
+            uio |= bit(self.qa, st) << (2 + n)
+        return uo, uio
 
 
-async def reset(dut):
-    """Pulse rst_n. Control pins (ui_in/uio_in) are left untouched —
-    call set_pins() before reset."""
+def raw_of(ui, uio):
+    return (ui & 0xFF) | ((uio & 0x03) << 8)
+
+
+async def start(dut):
+    clock = Clock(dut.clk, 100, unit="ns")  # 10 MHz system clock
+    cocotb.start_soon(clock.start())
     dut.ena.value = 1
+    dut.ui_in.value = 0
+    dut.uio_in.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 5)
+    await FallingEdge(dut.clk)
     dut.rst_n.value = 1
+    model = GoldenModel()
+    return model
 
 
-def set_pins(dut, fb_sel, rate, out_sel, freeze=0, inject=0):
-    dut.ui_in.value = (fb_sel & 0x1F) | ((rate & 0x7) << 5)
-    dut.uio_in.value = (
-        (out_sel & 0x1F) | (freeze << 5) | (inject << 6) | (((rate >> 3) & 1) << 7)
-    )
-
-
-# In gate-level simulation the synthesized cells carry unit delays and the
-# flip-flops power up as X (unknown) for the first cycles. Therefore:
-# sample well after the clock edge, and skip assertions during a short
-# warm-up (the golden model still tracks every cycle, so alignment holds).
-SETTLE_NS = 200
-WARMUP_CYCLES = 5
-
-
-async def run_and_check(dut, model, cycles, fb_sel, rate, out_sel,
-                        freeze=0, inject=0):
-    for i in range(cycles):
-        await ClockCycles(dut.clk, 1)
-        model.clock_edge(fb_sel, rate, freeze, inject)
-        if i < WARMUP_CYCLES:
-            continue
-        await Timer(SETTLE_NS, unit="ns")
-        got = dut.uo_out.value.to_unsigned()
-        exp = model.uo_expected(out_sel, freeze, inject, fb_sel)
-        assert got == exp, (
-            f"mismatch: q={model.q:08x} q2={model.q2:02x} cnt={model.cnt} "
-            f"uo={got:02x} expected={exp:02x}"
-        )
+async def tick(dut, model, ui, uio, check=True):
+    """Drive inputs (between edges), clock once, compare outputs."""
+    dut.ui_in.value = ui
+    dut.uio_in.value = uio
+    await RisingEdge(dut.clk)
+    model.clock(raw_of(ui, uio))
+    await FallingEdge(dut.clk)
+    if check:
+        uo, uio_exp = model.outputs()
+        got_uo = int(dut.uo_out.value)
+        got_uio = int(dut.uio_out.value) & 0xFC
+        assert got_uo == uo, f"uo_out {got_uo:08b} != model {uo:08b}"
+        assert got_uio == uio_exp, f"uio_out {got_uio:08b} != model {uio_exp:08b}"
 
 
 @cocotb.test()
-async def test_lockup_escape_and_sequence(dut):
-    """After reset (all zeros) the zero detector must seed the LFSR,
-    and the output stream must follow the golden model bit for bit."""
-    clock = Clock(dut.clk, 1, unit="us")
-    cocotb.start_soon(clock.start())
-
-    fb_sel, rate, out_sel = 21, 0, 31  # taps 32+22, full rate, listen to stage 32
-    set_pins(dut, fb_sel, rate, out_sel)
-    await reset(dut)
-
-    model = GoldenModel()
-    await run_and_check(dut, model, 500, fb_sel, rate, out_sel)
-
-    assert model.q != 0, "LFSR stuck at zero — lock-up elimination failed"
-    dut._log.info(f"LFSR alive, state after 500 steps: {model.q:08x}")
+async def test_pins(dut):
+    """uio[1:0] are inputs, uio[7:2] outputs."""
+    await start(dut)
+    await ClockCycles(dut.clk, 2)
+    assert int(dut.uio_oe.value) == 0b1111_1100
 
 
 @cocotb.test()
-async def test_clock_divider(dut):
-    """With rate=3 the LFSR must step only every 8th clock."""
-    clock = Clock(dut.clk, 1, unit="us")
-    cocotb.start_soon(clock.start())
-
-    fb_sel, rate, out_sel = 27, 3, 31  # taps 32+28
-    set_pins(dut, fb_sel, rate, out_sel)
-    await reset(dut)
-
-    model = GoldenModel()
-    await run_and_check(dut, model, 400, fb_sel, rate, out_sel)
-
-
-@cocotb.test()
-async def test_mux_b_select(dut):
-    """MUX B: every OUT_SEL value must route the matching register stage
-    to uo_out[7]."""
-    clock = Clock(dut.clk, 1, unit="us")
-    cocotb.start_soon(clock.start())
-
-    fb_sel, rate = 21, 0
-    set_pins(dut, fb_sel, rate, 0)
-    await reset(dut)
-
-    model = GoldenModel()
-    # let the register fill with a pseudo-random pattern
-    for _ in range(100):
-        await ClockCycles(dut.clk, 1)
-        model.clock_edge(fb_sel, rate)
-
-    # freeze the divider? no — instead check combinationally per step
-    for out_sel in range(32):
-        set_pins(dut, fb_sel, rate, out_sel)
-        await ClockCycles(dut.clk, 1)
-        model.clock_edge(fb_sel, rate)
-        await Timer(SETTLE_NS, unit="ns")
-        expected = (model.q >> out_sel) & 1
-        assert dut.uo_out.value.to_unsigned() >> 7 == expected, (
-            f"MUX B wrong for OUT_SEL={out_sel}"
-        )
+async def test_free_running(dut):
+    """Two clocks at different rates, no holds: matches the model and is alive."""
+    model = await start(dut)
+    seen_a, seen_b = set(), set()
+    for n in range(6000):
+        ca = (n // 3) & 1          # CLK_A: period 6 system clocks
+        cb = (n // 11) & 1         # CLK_B: period 22 system clocks
+        await tick(dut, model, ca | (cb << 1), 0)
+        uo = int(dut.uo_out.value)
+        seen_a.add(uo & 1)
+        seen_b.add((uo >> 1) & 1)
+    assert seen_a == {0, 1} and seen_b == {0, 1}, "outputs stuck"
 
 
 @cocotb.test()
-async def test_freeze_rotates(dut):
-    """FREEZE high: register contents rotate unchanged (period 32)."""
-    clock = Clock(dut.clk, 1, unit="us")
-    cocotb.start_soon(clock.start())
+async def test_random_inputs(dut):
+    """Random clocks, holds, REF, DATA, CFG_CLK and LOAD: matches the model."""
+    model = await start(dut)
+    rng = random.Random(20261127)
+    ui, uio = 0, 0
+    for n in range(20000):
+        if rng.random() < 0.25:
+            ui ^= 1                                  # CLK_A
+        if rng.random() < 0.07:
+            ui ^= 2                                  # CLK_B
+        if rng.random() < 0.01:
+            ui ^= 1 << rng.randrange(2, 6)           # one HOLD toggles
+        if rng.random() < 0.002:
+            ui ^= 1 << 6                             # REF
+        if rng.random() < 0.2:
+            ui ^= 1 << 7                             # DATA
+        if rng.random() < 0.05:
+            uio ^= 1                                 # CFG_CLK
+        if rng.random() < 0.003:
+            uio ^= 2                                 # LOAD
+        await tick(dut, model, ui, uio)
+        (la, ta, lb, tb), _l, _h, _r = model.sels()
+        assert model.tap_eff(la, ta) != la and model.tap_eff(lb, tb) != lb
 
-    fb_sel, rate, out_sel = 21, 0, 31
-    set_pins(dut, fb_sel, rate, out_sel)
-    await reset(dut)
 
-    model = GoldenModel()
-    for _ in range(75):
-        await ClockCycles(dut.clk, 1)
-        model.clock_edge(fb_sel, rate)
+async def pulse(dut, model, base_ui, base_uio, ui_bit=None, uio_bit=None, hold=3):
+    """One rising edge on a clock input, each level held for `hold` clocks."""
+    hi_ui = base_ui | (ui_bit or 0)
+    hi_uio = base_uio | (uio_bit or 0)
+    for _ in range(hold):
+        await tick(dut, model, hi_ui, hi_uio)
+    for _ in range(hold):
+        await tick(dut, model, base_ui, base_uio)
 
-    snapshot = model.q
-    assert snapshot != 0
 
-    set_pins(dut, fb_sel, rate, out_sel, freeze=1)
-    for _ in range(32):
-        await ClockCycles(dut.clk, 1)
-        model.clock_edge(fb_sel, rate, freeze=1)
-    await Timer(SETTLE_NS, unit="ns")
-
-    assert model.q == snapshot, "32 frozen steps must restore the state"
-    assert dut.uo_out.value.to_unsigned() == model.uo_expected(out_sel)
+async def load_config(dut, model, len_a, tap_a, len_b, tap_b):
+    """REF high, shift the 20-bit config in MSB first via DATA / CFG_CLK."""
+    REF = 1 << 6
+    chain = (len_a << 15) | (tap_a << 10) | (len_b << 5) | tap_b
+    for k in range(19, -1, -1):
+        d = ((chain >> k) & 1) << 7
+        await tick(dut, model, REF | d, 0)
+        await pulse(dut, model, REF | d, 0, uio_bit=1)
+    assert model.r == [len_a, tap_a, len_b, tap_b]
 
 
 @cocotb.test()
-async def test_mod_mode_matrix(dut):
-    """FREEZE+INJECT together: FB_SEL pins act as the LFO routing matrix.
-    Try several routings and speeds; all outputs must follow the model."""
-    clock = Clock(dut.clk, 1, unit="us")
-    cocotb.start_soon(clock.start())
+async def test_reference_period(dut):
+    """REF: length 7, tap 6 is a maximum-length XNOR LFSR: OUT_A repeats after exactly 127 steps."""
+    model = await start(dut)
+    REF = 1 << 6
+    await load_config(dut, model, 6, 5, 31, 21)
+    outs = []
+    for _ in range(2 * 127 + 60):
+        await pulse(dut, model, REF, 0, ui_bit=1)
+        outs.append(int(dut.uo_out.value) & 1)
+    seq = outs[40:]                          # skip settling of the upper stages
+    assert all(seq[k] == seq[k + 127] for k in range(len(seq) - 127)), "period is not 127"
+    assert any(seq[k] != seq[k + 1] for k in range(len(seq) - 1)), "output constant"
+    period = next(p for p in range(1, 128) if all(seq[k] == seq[k + p] for k in range(len(seq) - p)))
+    assert period == 127, f"shortest period {period}"
 
-    rate, out_sel = 0, 31
 
-    # routing[4:3]=speed, [2]=muxa, [1]=muxb, [0]=gate
-    routings = [
-        0b00111,  # everything routed, fastest LFO (/4)
-        0b01001,  # gate only, /16
-        0b10010,  # channel hop only, /64
-        0b11100,  # timbre mutation only, /256
-        0b00000,  # nothing routed: plain LFSR with fixed taps 32+22
-    ]
+@cocotb.test()
+async def test_load_state(dut):
+    """LOAD: clock a 32-bit state into A, then read it back on the phase taps."""
+    model = await start(dut)
+    REF = 1 << 6
+    await load_config(dut, model, 31, 21, 31, 12)
+    value = 0xDEADBEEF
+    for k in range(31, -1, -1):              # stage 32 bit first, stage 1 bit last
+        d = ((value >> k) & 1) << 7
+        await tick(dut, model, REF | d, 2)
+        await pulse(dut, model, REF | d, 2, ui_bit=1)
+    await tick(dut, model, REF, 0)
+    assert model.qa == value
+    uo, uio = int(dut.uo_out.value), int(dut.uio_out.value)
+    for n, st in enumerate(UO_TAPS):
+        assert bit(uo, 3 + n) == bit(value, st), f"stage {st + 1}"
+    for n, st in enumerate(UIO_TAPS):
+        assert bit(uio, 2 + n) == bit(value, st), f"stage {st + 1}"
 
-    first = True
-    model = GoldenModel()
-    for routing in routings:
-        set_pins(dut, routing, rate, out_sel, freeze=1, inject=1)
-        if first:
-            await reset(dut)
-            first = False
-        await run_and_check(dut, model, 600, routing, rate, out_sel,
-                            freeze=1, inject=1)
 
-    assert model.q != 0, "main LFSR must run in MOD mode"
-    assert model.q2 != 0, "modulator LFSR must run"
+@cocotb.test()
+async def test_lock_release(dut):
+    """All-ones (the XNOR trap): the detector forces a 0 into stage 1."""
+    model = await start(dut)
+    REF = 1 << 6
+    LOAD = 2
+    await load_config(dut, model, 31, 21, 31, 12)
+    for _ in range(32):                           # load the lock state
+        await tick(dut, model, REF | (1 << 7), LOAD)
+        await pulse(dut, model, REF | (1 << 7), LOAD, ui_bit=1)
+    await tick(dut, model, REF, 0)
+    assert model.qa == M32
+    await pulse(dut, model, REF, 0, ui_bit=1)     # one normal step
+    assert model.qa == (M32 << 1) & M32, "a 0 must enter stage 1"
+
+
+@cocotb.test()
+async def test_never_equal(dut):
+    """Config with length = tap: the tap moves by one stage, so no flood of ones."""
+    model = await start(dut)
+    REF = 1 << 6
+    await load_config(dut, model, 9, 9, 31, 12)   # A: length = tap = stage 10
+    for _ in range(300):
+        await pulse(dut, model, REF, 0, ui_bit=1)
+    assert model.qa != M32, "register flooded with ones"
+    assert 0 < bin(model.qa).count("1") < 32

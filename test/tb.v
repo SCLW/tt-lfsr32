@@ -27,7 +27,7 @@ module tb ();
   wire VGND = 1'b0;
 `endif
 
-  tt_um_sclw_lfsr32 user_project (
+  tt_um_sclw_dual_lfsr user_project (
 
       // Include power ports for the Gate Level test:
 `ifdef GL_TEST
