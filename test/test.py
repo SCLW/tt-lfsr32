@@ -4,9 +4,10 @@
 # Testbench for the dual cross-coupled LFSR.
 # A Python golden model mirrors every register of the RTL (input
 # synchronizers, edge detectors, hold/config registers, both LFSRs) clock by
-# clock and checks all outputs. Two further tests check behaviour against
-# theory independently of the model: a maximum-length period in reference
-# mode, and loading a register state.
+# clock and checks all outputs. Further tests check behaviour against theory
+# independently of the model: a maximum-length period in reference mode,
+# loading a register state, the lock, never equal, the EXT gate with zero
+# rescue, and the separation of play mode (EXT) and reference mode (LOAD).
 
 import random
 
@@ -51,27 +52,31 @@ class GoldenModel:
         return tap ^ 1 if tap == length else tap
 
     @classmethod
-    def lfsr_next(cls, q, length, tap, load, data):
+    def lfsr_next(cls, q, length, tap, load, data, ext):
         tap = cls.tap_eff(length, tap)
         if load:
             din = data
         elif q == M32:
-            din = 0
+            din = 0                                   # lock
         else:
-            din = 1 - (bit(q, length) ^ bit(q, tap))
+            din = 1 - (bit(q, length) ^ bit(q, tap))  # XNOR
+            if q != 0:                                # zero rescue
+                din &= ext                            # EXT gate
         return ((q << 1) | din) & M32
 
     def clock(self, raw):
         """One rising clock edge with the given raw input bits (10 bits)."""
         s = self.sync2
-        clk_a, clk_b, data, cfg, load = bit(s, 0), bit(s, 1), bit(s, 7), bit(s, 8), bit(s, 9)
+        clk_a, clk_b, data, cfg, load_pin = bit(s, 0), bit(s, 1), bit(s, 7), bit(s, 8), bit(s, 9)
         step_a = clk_a and not bit(self.prev, 0)
         step_b = clk_b and not bit(self.prev, 1)
         cfg_step = cfg and not bit(self.prev, 2)
         (len_a, tap_a, len_b, tap_b), live, holds, ref = self.sels()
+        ext_a, ext_b = (1, 1) if ref else (cfg, load_pin)   # EXT only in play mode
+        load = load_pin if ref else 0                        # LOAD only in reference mode
 
-        qa_n = self.lfsr_next(self.qa, len_a, tap_a, load, data) if step_a else self.qa
-        qb_n = self.lfsr_next(self.qb, len_b, tap_b, load, data) if step_b else self.qb
+        qa_n = self.lfsr_next(self.qa, len_a, tap_a, load, data, ext_a) if step_a else self.qa
+        qb_n = self.lfsr_next(self.qb, len_b, tap_b, load, data, ext_b) if step_b else self.qb
 
         r_n = list(self.r)
         if ref:
@@ -144,13 +149,13 @@ async def test_pins(dut):
 
 @cocotb.test()
 async def test_free_running(dut):
-    """Two clocks at different rates, no holds: matches the model and is alive."""
+    """Two clocks at different rates, no holds, EXT open (pulled up): matches the model and is alive."""
     model = await start(dut)
     seen_a, seen_b = set(), set()
     for n in range(6000):
         ca = (n // 3) & 1          # CLK_A: period 6 system clocks
         cb = (n // 11) & 1         # CLK_B: period 22 system clocks
-        await tick(dut, model, ca | (cb << 1), 0)
+        await tick(dut, model, ca | (cb << 1), 0b11)
         uo = int(dut.uo_out.value)
         seen_a.add(uo & 1)
         seen_b.add((uo >> 1) & 1)
@@ -159,7 +164,7 @@ async def test_free_running(dut):
 
 @cocotb.test()
 async def test_random_inputs(dut):
-    """Random clocks, holds, REF, DATA, CFG_CLK and LOAD: matches the model."""
+    """Random clocks, holds, REF, DATA and the two uio inputs (EXT_A/CFG_CLK, EXT_B/LOAD): matches the model."""
     model = await start(dut)
     rng = random.Random(20261127)
     ui, uio = 0, 0
@@ -176,8 +181,8 @@ async def test_random_inputs(dut):
             ui ^= 1 << 7                             # DATA
         if rng.random() < 0.05:
             uio ^= 1                                 # CFG_CLK
-        if rng.random() < 0.003:
-            uio ^= 2                                 # LOAD
+        if rng.random() < 0.02:
+            uio ^= 2                                 # EXT_B / LOAD
         await tick(dut, model, ui, uio)
         (la, ta, lb, tb), _l, _h, _r = model.sels()
         assert model.tap_eff(la, ta) != la and model.tap_eff(lb, tb) != lb
@@ -267,3 +272,52 @@ async def test_never_equal(dut):
         await pulse(dut, model, REF, 0, ui_bit=1)
     assert model.qa != M32, "register flooded with ones"
     assert 0 < bin(model.qa).count("1") < 32
+
+
+@cocotb.test()
+async def test_ext_gate_zero_rescue(dut):
+    """EXT_A = 0 (gate closed): A cannot die; from all zeros a single 1 travels through, once every 33 steps."""
+    model = await start(dut)
+    EXT_B = 2                                     # EXT_A low, EXT_B open
+    states = []
+    for _ in range(3 * 33):
+        await pulse(dut, model, 0, EXT_B, ui_bit=1)
+        states.append(model.qa)
+    assert all(bin(q).count("1") <= 1 for q in states), "gate closed: at most one 1 in the register"
+    ones = [k for k, q in enumerate(states) if q == 1]
+    assert len(ones) == 3 and ones[1] - ones[0] == 33 and ones[2] - ones[1] == 33, f"rescue period: {ones}"
+    assert 0 not in [states[k] for k in range(1, len(states)) if states[k - 1] == 0], "all zeros twice in a row"
+
+
+@cocotb.test()
+async def test_ext_gate_loop(dut):
+    """Closed loop on one board (EXT_A <- OUT_B, EXT_B <- OUT_A): never silent, both outputs keep changing."""
+    model = await start(dut)
+    seen_a, seen_b = set(), set()
+    zero_both = 0
+    uio = 0
+    for n in range(8000):
+        ca = (n // 3) & 1
+        cb = (n // 7) & 1
+        await tick(dut, model, ca | (cb << 1), uio)
+        uo = int(dut.uo_out.value)
+        oa, ob = uo & 1, (uo >> 1) & 1
+        uio = ob | (oa << 1)                      # jumpers: OUT_B -> EXT_A, OUT_A -> EXT_B
+        if n > 4000:
+            seen_a.add(oa)
+            seen_b.add(ob)
+            zero_both += (model.qa == 0 and model.qb == 0)
+    assert seen_a == {0, 1} and seen_b == {0, 1}, "loop went silent"
+    assert zero_both < 400, f"both registers all zeros too often: {zero_both}"
+
+
+@cocotb.test()
+async def test_load_only_in_ref(dut):
+    """Play mode: the LOAD pin is EXT_B and must not load DATA into the registers.
+    (Reference mode ignoring EXT is covered by test_reference_period, which runs with both uio pins low.)"""
+    model = await start(dut)
+    DATA = 1 << 7
+    for _ in range(40):                           # REF low, LOAD/EXT_B high, DATA high, step A
+        await pulse(dut, model, DATA, 0b11, ui_bit=1)
+    assert model.qa != M32, "LOAD acted outside reference mode"
+    assert any(bit(model.qa, k) == 0 for k in range(32))

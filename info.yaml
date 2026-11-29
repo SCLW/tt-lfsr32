@@ -3,7 +3,7 @@ project:
   title:        "Dual Cross-Coupled LFSR"
   author:       "Lorenz Schwarz"
   discord:      ""
-  description:  "Two 32-stage XNOR LFSRs with their own clocks; each one's length and feedback tap are chosen by the other. Lunetta-style sound generator."
+  description:  "Two 32-stage XNOR LFSRs with their own clocks; each one's length and feedback tap are chosen by the other. Boards can be cascaded via two gate inputs. Lunetta-style sound generator."
   language:     "Verilog"
   clock_hz:     10000000  # system clock for input sampling; the LFSRs step on the external clocks CLK_A / CLK_B
 
@@ -31,7 +31,7 @@ pinout:
   ui[4]: "HOLD_LEN_B"
   ui[5]: "HOLD_TAP_B"
   ui[6]: "REF"
-  ui[7]: "DATA"
+  ui[7]: "DATA (REF high)"
 
   # Outputs
   uo[0]: "OUT_A"
@@ -44,8 +44,8 @@ pinout:
   uo[7]: "A_STAGE14"
 
   # Bidirectional pins
-  uio[0]: "CFG_CLK"
-  uio[1]: "LOAD"
+  uio[0]: "EXT_A (REF low) / CFG_CLK (REF high)"
+  uio[1]: "EXT_B (REF low) / LOAD (REF high)"
   uio[2]: "A_STAGE17"
   uio[3]: "A_STAGE20"
   uio[4]: "A_STAGE23"

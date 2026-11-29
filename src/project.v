@@ -12,9 +12,15 @@
  *   B's tap    <- A stages 1-5     B's length <- A stages 6-10
  * Four HOLD inputs freeze the current select value of each mux.
  *
- * Reference mode (for comparisons with other implementations):
- *   REF high: all four muxes use the config register, i.e. the four hold
- *   registers chained into 20 bits {lenA, tapA, lenB, tapB}, shifted in
+ * Coupling (REF low): EXT_A on uio[0] and EXT_B on uio[1] gate the feedback
+ * of A and B: new bit = (end XNOR tap) AND EXT. Connect them to outputs of
+ * another board (OUT_A, OUT_B, A XOR B) to cascade boards. Open EXT pins
+ * need a pull-up on the board (EXT = 1 = no effect). A register that is all
+ * zeros ignores EXT (zero rescue), so closed loops of boards cannot die.
+ *
+ * Reference mode (REF high, for comparisons with other implementations):
+ *   EXT is ignored. All four muxes use the config register, i.e. the four
+ *   hold registers chained into 20 bits {lenA, tapA, lenB, tapB}, shifted in
  *   MSB first from DATA on rising CFG_CLK.
  *   LOAD high: stage 1 of both LFSRs takes DATA instead of the feedback on
  *   each of their steps, so any register state can be clocked in.
@@ -23,8 +29,9 @@
  *   ui_in[0]  CLK_A        ui_in[4]  HOLD_LEN_B
  *   ui_in[1]  CLK_B        ui_in[5]  HOLD_TAP_B
  *   ui_in[2]  HOLD_LEN_A   ui_in[6]  REF
- *   ui_in[3]  HOLD_TAP_A   ui_in[7]  DATA
- *   uio[0]    CFG_CLK (in) uio[1]    LOAD (in)
+ *   ui_in[3]  HOLD_TAP_A   ui_in[7]  DATA (REF high)
+ *   uio[0]    EXT_A (REF low) / CFG_CLK (REF high)
+ *   uio[1]    EXT_B (REF low) / LOAD    (REF high)
  *   uo_out[0] OUT_A   uo_out[1] OUT_B   uo_out[2] OUT_A XOR OUT_B
  *   uo_out[7:3]  A stages 14, 11, 8, 5, 2
  *   uio_out[7:2] A stages 32, 29, 26, 23, 20, 17
@@ -66,8 +73,13 @@ module tt_um_sclw_dual_lfsr (
   wire hold_tap_b = sync2[5];
   wire ref_mode = sync2[6];
   wire data     = sync2[7];
-  wire cfg_clk  = sync2[8];
-  wire load     = sync2[9];
+  wire cfg_clk  = sync2[8];            // same pin as EXT_A
+  wire load_pin = sync2[9];            // same pin as EXT_B
+
+  // coupling gates only in play mode, LOAD only in reference mode
+  wire ext_a    = ref_mode | sync2[8];
+  wire ext_b    = ref_mode | sync2[9];
+  wire load     = ref_mode & load_pin;
 
   // rising-edge detection for the three clock inputs
   reg [2:0] prev;
@@ -122,6 +134,7 @@ module tt_um_sclw_dual_lfsr (
       .step   (step_a),
       .len_sel(len_a),
       .tap_sel(tap_a),
+      .ext    (ext_a),
       .load   (load),
       .data   (data),
       .q      (qa),
@@ -134,6 +147,7 @@ module tt_um_sclw_dual_lfsr (
       .step   (step_b),
       .len_sel(len_b),
       .tap_sel(tap_b),
+      .ext    (ext_b),
       .load   (load),
       .data   (data),
       .q      (qb),
